@@ -9,6 +9,7 @@ Open a WebGL build folder, or drop it on the window. Shrinkray reads it on your 
 - **Unity's build report** from Editor.log: every asset in the build, biggest first.
 - **What to change**, ranked: each fix names the Unity setting, and the saving where it can be measured.
 - **What changed since your last build.** Shrinkray watches the folder and re-checks when Unity writes a new build.
+- **Apply and rebuild.** Tick the fixes you want: Shrinkray changes those settings in your Unity project, builds it again with Unity in the background, and saves the smaller build as a `.zip`. Undo puts the settings back.
 
 Nothing is uploaded. No account, no telemetry.
 
@@ -36,6 +37,29 @@ Per-asset fixes come from the build report Unity writes to its Editor.log after 
 | macOS | `~/Library/Logs/Unity/Editor.log` |
 
 When the editor restarts, Unity renames the log to `Editor-prev.log`; Shrinkray checks that one too. You can also drop any log file on the window, for example one from a build machine.
+
+## Apply and rebuild
+
+Fixes Shrinkray can apply get a checkbox. Tick them, pick the options (Max Size for textures, audio quality, and so on), and choose **Review and apply**. Shrinkray:
+
+1. Finds the Unity project of the build: a folder the build sits in, the project in Editor.log, or a Unity Hub project with the same name. You can choose another one.
+2. Uses the Unity editor of exactly the project's version from Unity Hub, so the project isn't upgraded. It needs WebGL Build Support.
+3. Adds a small editor script to `Assets/ShrinkrayTemp`, runs Unity in batch mode to change the settings and build for WebGL, then removes the script again.
+4. Puts the new build in a folder next to the old one (`<build>-shrinkray`), shows the new size, and can save it as a `.zip` with `index.html` at the top, ready for itch.io.
+
+Close the project in Unity first: Unity can't build a project that's open in another editor. The changes stay in your project, which is the point, so commit it to version control first if you can. Shrinkray also keeps its own record of the old values, and **Undo those changes** puts them back.
+
+| Fix | What Shrinkray changes |
+| --- | --- |
+| Compression | Compression Format: Brotli, and optionally Decompression Fallback |
+| Debug info in the `.wasm` | Development Build off, Debug Symbols off |
+| Code size | Code Optimization: Disk Size with LTO and IL2CPP Code Generation: smaller builds. Optional: Managed Stripping Level High, Enable Exceptions None (both can break a game, so they're off until you tick them) |
+| Textures | A WebGL override with a lower Max Size, optionally Crunch Compression, per texture you tick |
+| Audio | Lower quality and an optimized sample rate, optionally Force To Mono. Unity has no WebGL-only audio settings, so this changes the clip for every platform |
+| Meshes and animations | Mesh Compression, optionally Read/Write off; Anim. Compression Optimal (model files only) |
+| Splash screen, symbols file, host headers | Show Splash Screen off; Debug Symbols off; Decompression Fallback on |
+
+Fonts, `Resources` folders, shaders and videos stay advice: changing them safely takes a person.
 
 ## What it checks
 

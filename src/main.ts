@@ -4,8 +4,9 @@ import './styles.css';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { open } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 
+import { changesFor, defaultChoice, describe, planFor, type Change, type FixChoice, type Option, type Plan, type Selection } from './apply';
 import { bytes, percent, signedBytes, time, MEGABYTE } from './format';
 import {
   budget,
@@ -21,7 +22,30 @@ import {
 import { markdown } from './markdown';
 import { otherPlatform, parseBuildReport, type AssetType, type BuildReport } from './report';
 import { buildFixes, compressionLabel, displayName, downloadSize, unpackedSize, type Fix } from './rules';
-import type { BuildScan, Entry, LogRead } from './types';
+import type { BuildScan, Entry, LogRead, ProjectInfo, RunOutcome, RunStarted } from './types';
+
+/** An apply run that can be undone: the undo file ShrinkrayRunner.cs wrote. */
+interface UndoRecord {
+  file: string;
+  at: number;
+  count: number;
+}
+
+interface ApplyState {
+  selection: Selection;
+  project: ProjectInfo | null;
+  /** Looked for the project of this build already. */
+  looked: boolean;
+  phase: 'idle' | 'confirm' | 'running' | 'done';
+  mode: 'apply' | 'revert';
+  progress: string;
+  startedAt: number;
+  started: RunStarted | null;
+  outcome: RunOutcome | null;
+  /** The build that was optimized, and the scan of the new one. */
+  before: BuildScan | null;
+  after: BuildScan | null;
+}
 
 interface State {
   folder: string | null;
@@ -40,7 +64,22 @@ interface State {
   status: 'empty' | 'scanning' | 'ready' | 'error';
   error: string;
   watching: boolean;
+  apply: ApplyState;
 }
+
+const freshApply = (): ApplyState => ({
+  selection: {},
+  project: null,
+  looked: false,
+  phase: 'idle',
+  mode: 'apply',
+  progress: '',
+  startedAt: 0,
+  started: null,
+  outcome: null,
+  before: null,
+  after: null,
+});
 
 const state: State = {
   folder: null,
@@ -55,6 +94,7 @@ const state: State = {
   status: 'empty',
   error: '',
   watching: false,
+  apply: freshApply(),
 };
 
 const app = document.querySelector<HTMLElement>('#app')!;
@@ -95,12 +135,18 @@ let scanning = false;
 let rescanQueued = false;
 
 async function openFolder(folder: string, opts: { quiet?: boolean } = {}): Promise<void> {
+  if (state.apply.phase === 'running') {
+    toast('Unity is still working on the last build');
+    return;
+  }
   state.folder = folder;
   state.comparison = null;
   state.reportAnyway = false;
+  state.apply = freshApply();
   await rescan(opts);
   if (state.status === 'ready' && state.scan) {
     rememberFolder(store, folder);
+    void findProject();
     try {
       await invoke('watch_build', { path: state.scan.root });
       state.watching = true;
@@ -217,6 +263,209 @@ async function handleDrop(path: string): Promise<void> {
   await openFolder(path);
 }
 
+// ---------------------------------------------------------------- applying fixes
+
+const key = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+const projectKey = (scan: BuildScan) => `shrinkray:project:${key(scan.buildDir)}`;
+const editorKey = (project: string) => `shrinkray:editor:${key(project)}`;
+const undoKey = (project: string) => `shrinkray:undo:${key(project)}`;
+
+function readJson<T>(name: string): T | null {
+  try {
+    return JSON.parse(store.getItem(name) ?? 'null') as T | null;
+  } catch {
+    return null;
+  }
+}
+
+function undoRecord(project: string): UndoRecord | null {
+  return readJson<UndoRecord>(undoKey(project));
+}
+
+/** The Unity version the fixes are planned for: the project's, else the build's. */
+function planVersion(): string | null {
+  return state.apply.project?.unityVersion ?? state.scan?.unityVersion ?? null;
+}
+
+function pickedChanges(): Change[] {
+  return changesFor(state.fixes, state.apply.selection, planVersion());
+}
+
+function choiceFor(fixId: string, plan: Plan): FixChoice {
+  return (state.apply.selection[fixId] ??= defaultChoice(plan));
+}
+
+/** The project chosen for this build before, else the best guess. */
+async function findProject(): Promise<void> {
+  const scan = state.scan;
+  if (!scan) return;
+  const saved = store.getItem(projectKey(scan));
+  let candidates: string[] = [];
+  try {
+    candidates = await invoke<string[]>('find_projects', {
+      buildRoot: scan.root,
+      name: displayName(scan),
+      logProject: state.log?.projectPath ?? null,
+    });
+  } catch (e) {
+    console.warn('find_projects failed', e);
+  }
+  const path = saved ?? candidates[0];
+  if (path) await useProject(path, { quiet: true });
+  state.apply.looked = true;
+  render();
+}
+
+async function useProject(path: string, opts: { quiet?: boolean } = {}): Promise<void> {
+  try {
+    const info = await invoke<ProjectInfo>('project_info', { path, editor: store.getItem(editorKey(path)) });
+    if (info.problem && !info.unityVersion && !opts.quiet) {
+      toast('That folder isn’t a Unity project');
+      return;
+    }
+    if (info.unityVersion || !opts.quiet) {
+      state.apply.project = info;
+      if (state.scan) store.setItem(projectKey(state.scan), path);
+    }
+  } catch (e) {
+    console.warn('project_info failed', e);
+  }
+  render();
+}
+
+async function chooseProject(): Promise<void> {
+  const folder = await open({ directory: true, title: 'Choose the Unity project of this build' });
+  if (typeof folder === 'string') await useProject(folder);
+}
+
+async function chooseEditor(): Promise<void> {
+  const project = state.apply.project;
+  if (!project) return;
+  const windows = navigator.userAgent.includes('Windows');
+  const file = await open({
+    title: `Choose the Unity editor for Unity ${project.unityVersion ?? ''}`.trim(),
+    filters: windows ? [{ name: 'Unity editor', extensions: ['exe'] }] : undefined,
+  });
+  if (typeof file !== 'string') return;
+  store.setItem(editorKey(project.path), file);
+  await useProject(project.path);
+}
+
+function confirmRun(mode: 'apply' | 'revert'): void {
+  state.apply.mode = mode;
+  state.apply.phase = 'confirm';
+  state.apply.outcome = null;
+  render();
+  document.querySelector('#apply')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+async function startRun(): Promise<void> {
+  const { project, mode } = state.apply;
+  const scan = state.scan;
+  if (!project?.editor || !scan) return;
+  const undo = undoRecord(project.path);
+  const changes = mode === 'apply' ? pickedChanges() : [];
+  try {
+    state.apply.started = await invoke<RunStarted>('start_unity', {
+      request: {
+        project: project.path,
+        editor: project.editor,
+        mode,
+        changes,
+        build: mode === 'apply',
+        near: scan.root,
+        undoFile: mode === 'revert' ? (undo?.file ?? null) : null,
+      },
+    });
+  } catch (e) {
+    toast(String(e));
+    await useProject(project.path);
+    return;
+  }
+  state.apply.phase = 'running';
+  state.apply.progress = 'Starting Unity';
+  state.apply.startedAt = Date.now();
+  state.apply.before = scan;
+  state.apply.after = null;
+  render();
+}
+
+async function cancelRun(): Promise<void> {
+  state.apply.progress = 'Stopping Unity';
+  updateProgress();
+  await invoke('cancel_unity');
+}
+
+async function finishRun(outcome: RunOutcome): Promise<void> {
+  const a = state.apply;
+  a.outcome = outcome;
+  const project = a.project?.path;
+  const undoFile = outcome.result?.undoPath;
+  if (project && a.mode === 'apply' && undoFile) {
+    const record: UndoRecord = { file: undoFile, at: Date.now(), count: outcome.result?.applied.length ?? 0 };
+    store.setItem(undoKey(project), JSON.stringify(record));
+  }
+  if (project && a.mode === 'revert' && outcome.ok) store.removeItem(undoKey(project));
+  if (outcome.ok && a.mode === 'apply' && outcome.outputPath) {
+    try {
+      a.after = await invoke<BuildScan>('scan_build', { path: outcome.outputPath });
+    } catch (e) {
+      console.warn('scan of the new build failed', e);
+    }
+  }
+  if (outcome.ok) a.selection = {};
+  a.phase = 'done';
+  if (project) await useProject(project);
+  render();
+}
+
+async function saveZip(): Promise<void> {
+  const folder = state.apply.outcome?.outputPath;
+  if (!folder || !state.scan) return;
+  const dest = await save({
+    title: 'Save the new build as a .zip',
+    defaultPath: `${displayName(state.scan).replace(/[\\/:*?"<>|]/g, '')}-shrinkray.zip`,
+    filters: [{ name: 'Zip archive', extensions: ['zip'] }],
+  });
+  if (!dest) return;
+  toast('Zipping the build…');
+  try {
+    const size = await invoke<number>('export_zip', { folder, dest });
+    toast(`Saved ${bytes(size)} zip`);
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+async function reveal(path: string): Promise<void> {
+  try {
+    await invoke('reveal', { path });
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+async function openNewBuild(): Promise<void> {
+  const outcome = state.apply.outcome;
+  if (!outcome?.outputPath) return;
+  // Unity's batch log has the new build's report.
+  state.logPath = outcome.logPath;
+  await openFolder(outcome.outputPath);
+}
+
+/** Progress arrives several times a second: update the text without re-rendering. */
+function updateProgress(): void {
+  const line = document.querySelector('#run-progress');
+  if (line) line.textContent = state.apply.progress;
+  const elapsed = document.querySelector('#run-elapsed');
+  if (elapsed) elapsed.textContent = duration(Date.now() - state.apply.startedAt);
+}
+
+function duration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
 // ---------------------------------------------------------------- rendering
 
 function render(): void {
@@ -309,9 +558,10 @@ function readyView(): HTMLElement[] {
     h(
       'div',
       { class: 'columns' },
-      h('div', { class: 'stack' }, fixesView(), state.comparison ? changesView(state.comparison) : null),
+      h('div', { class: 'stack' }, fixesView(), applyView(), state.comparison ? changesView(state.comparison) : null),
       h('div', { class: 'stack' }, downloadView(scan), dataView(scan), wasmView(scan), reportView()),
     ),
+    ...[applyBar()].filter((b) => b !== null),
   ];
 }
 
@@ -422,25 +672,318 @@ function fixView(fix: Fix): HTMLElement {
     : fix.stake
       ? h('span', { class: 'amount' }, bytes(fix.stake), h('span', { class: 'muted' }, ` ${fix.stakeLabel}`))
       : null;
+  const plan = planFor(fix, planVersion());
+  const choice = plan ? choiceFor(fix.id, plan) : null;
+  const locked = state.apply.phase === 'running';
+  const pick = plan
+    ? h(
+        'label',
+        { class: 'pick', title: 'Let Shrinkray apply this fix' },
+        h('input', {
+          type: 'checkbox',
+          checked: choice!.on,
+          disabled: locked,
+          'aria-label': `Apply: ${fix.title}`,
+          onchange: (e) => {
+            choice!.on = (e.target as HTMLInputElement).checked;
+            render();
+          },
+        }),
+      )
+    : null;
+  const perItem = !!(plan?.canChange && choice?.on);
   return h(
     'li',
-    { class: `fix ${fix.level}` },
-    h('div', { class: 'fix-head' }, h('span', { class: `tag ${fix.level}` }, fix.level === 'fix' ? 'Fix' : 'Check'), h('h3', {}, fix.title), amount),
+    { class: `fix ${fix.level}${choice?.on ? ' picked' : ''}` },
+    h('div', { class: 'fix-head' }, pick, h('span', { class: `tag ${fix.level}` }, fix.level === 'fix' ? 'Fix' : 'Check'), h('h3', {}, fix.title), amount),
     h('p', {}, fix.why),
     h('ul', { class: 'where' }, ...fix.where.map((w) => h('li', {}, w))),
+    plan && choice?.on && plan.options.length ? optionsView(plan.options, choice, locked) : null,
+    !plan ? h('p', { class: 'muted small' }, 'Shrinkray can’t apply this one for you: change it in Unity.') : null,
     fix.items.length
       ? h(
           'details',
-          {},
-          h('summary', {}, `${fix.items.length} item${fix.items.length === 1 ? '' : 's'}`),
+          { open: perItem },
+          h('summary', {}, perItem ? itemSummary(fix, plan!, choice!) : `${fix.items.length} item${fix.items.length === 1 ? '' : 's'}`),
           h(
             'table',
             { class: 'items' },
-            h('tbody', {}, ...fix.items.map((i) => h('tr', {}, pathCell(i.label), h('td', { class: 'num' }, bytes(i.size))))),
+            h(
+              'tbody',
+              {},
+              ...fix.items.map((i) =>
+                h('tr', {}, perItem ? itemPick(i.path, plan!, choice!, locked) : null, pathCell(i.label), h('td', { class: 'num' }, bytes(i.size))),
+              ),
+            ),
           ),
         )
       : null,
   );
+}
+
+function optionsView(options: Option[], choice: FixChoice, locked: boolean): HTMLElement {
+  return h(
+    'div',
+    { class: 'apply-options' },
+    ...options.map((o) => {
+      const note = o.note ? h('span', { class: `muted small${o.risky ? ' risky' : ''}` }, o.risky ? `Careful: ${o.note}` : o.note) : null;
+      if (o.choices) {
+        const select = h(
+          'select',
+          {
+            disabled: locked,
+            onchange: (e) => {
+              choice.options[o.id] = (e.target as HTMLSelectElement).value;
+              render();
+            },
+          },
+          ...o.choices.map((c) => h('option', { value: c.value, selected: choice.options[o.id] === c.value }, c.label)),
+        );
+        return h('label', { class: 'option' }, h('span', {}, o.label), select, note);
+      }
+      return h(
+        'label',
+        { class: 'option' },
+        h('input', {
+          type: 'checkbox',
+          checked: !!choice.options[o.id],
+          disabled: locked,
+          onchange: (e) => {
+            choice.options[o.id] = (e.target as HTMLInputElement).checked;
+            render();
+          },
+        }),
+        h('span', {}, o.label),
+        note,
+      );
+    }),
+  );
+}
+
+function itemSummary(fix: Fix, plan: Plan, choice: FixChoice): string {
+  const changeable = fix.items.filter((i) => i.path && plan.canChange!(i.path));
+  const picked = changeable.filter((i) => !choice.off.includes(i.path!)).length;
+  const rest = fix.items.length - changeable.length;
+  return `${picked} of ${changeable.length} picked${rest ? `; Shrinkray can’t change the other ${rest}` : ''}`;
+}
+
+function itemPick(path: string | undefined, plan: Plan, choice: FixChoice, locked: boolean): HTMLElement {
+  if (!path || !plan.canChange!(path)) return h('td', { class: 'pick-cell muted', title: 'Shrinkray can’t change this kind of file' }, '–');
+  return h(
+    'td',
+    { class: 'pick-cell' },
+    h('input', {
+      type: 'checkbox',
+      checked: !choice.off.includes(path),
+      disabled: locked,
+      'aria-label': `Change ${path}`,
+      onchange: (e) => {
+        const on = (e.target as HTMLInputElement).checked;
+        choice.off = on ? choice.off.filter((p) => p !== path) : [...choice.off, path];
+        render();
+      },
+    }),
+  );
+}
+
+// ---------------------------------------------------------------- the apply panel
+
+function applyBar(): HTMLElement | null {
+  const a = state.apply;
+  if (a.phase === 'running') {
+    return h(
+      'div',
+      { class: 'apply-bar', role: 'status' },
+      h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+      h('span', {}, a.mode === 'apply' ? 'Unity is rebuilding the project' : 'Unity is undoing the changes'),
+      h('button', { class: 'secondary', onclick: () => document.querySelector('#apply')?.scrollIntoView({ behavior: 'smooth' }) }, 'Show'),
+    );
+  }
+  const count = pickedChanges().length;
+  if (a.phase !== 'idle' || count === 0) return null;
+  return h(
+    'div',
+    { class: 'apply-bar' },
+    h('span', {}, `${count} change${count === 1 ? '' : 's'} picked`),
+    h('button', { onclick: () => confirmRun('apply'), disabled: !!a.project?.problem || !a.project }, 'Review and apply'),
+  );
+}
+
+function applyView(): HTMLElement {
+  const a = state.apply;
+  const body: Child[] = [];
+  if (a.phase === 'running') body.push(...runningView());
+  else if (a.phase === 'done' && a.outcome) body.push(...doneView(a.outcome));
+  else if (a.phase === 'confirm') body.push(...confirmView());
+  else body.push(...idleView());
+  return h('section', { class: 'card apply', id: 'apply' }, h('h2', {}, 'Apply and rebuild'), ...body);
+}
+
+function projectView(): HTMLElement {
+  const a = state.apply;
+  const p = a.project;
+  if (!p) {
+    return h(
+      'div',
+      { class: 'project' },
+      h('p', { class: 'muted' }, a.looked ? 'Shrinkray didn’t find the Unity project of this build.' : 'Looking for the Unity project of this build…'),
+      h('div', { class: 'row' }, h('button', { class: 'secondary', onclick: () => void chooseProject() }, 'Choose project…')),
+    );
+  }
+  const actions = h('div', { class: 'row' }, h('button', { class: 'secondary', onclick: () => void chooseProject() }, 'Change project…'));
+  if (!p.editor && p.unityVersion) actions.append(h('button', { class: 'secondary', onclick: () => void chooseEditor() }, 'Choose Unity editor…'));
+  if (p.isOpen) actions.append(h('button', { class: 'secondary', onclick: () => void useProject(p.path) }, 'Check again'));
+  return h(
+    'div',
+    { class: 'project' },
+    h('p', { class: 'muted small' }, `Unity project${p.unityVersion ? ` · Unity ${p.unityVersion}` : ''}`),
+    h('p', { class: 'mono small path', title: p.path }, p.path),
+    p.problem ? h('p', { class: 'bad small' }, p.problem) : null,
+    actions,
+  );
+}
+
+function idleView(): Child[] {
+  const count = pickedChanges().length;
+  const p = state.apply.project;
+  const undo = p ? undoRecord(p.path) : null;
+  return [
+    h(
+      'p',
+      { class: 'muted' },
+      'Tick the fixes Shrinkray can apply. It changes those settings in your Unity project, builds it again with Unity in the background, and puts the new build next to this one.',
+    ),
+    projectView(),
+    h(
+      'div',
+      { class: 'row apply-go' },
+      h('button', { onclick: () => confirmRun('apply'), disabled: count === 0 || !p || !!p.problem }, count ? `Review ${count} change${count === 1 ? '' : 's'}` : 'Review changes'),
+      count === 0 ? h('span', { class: 'muted small' }, 'No fixes ticked yet.') : null,
+    ),
+    undo
+      ? h(
+          'div',
+          { class: 'undo' },
+          h('p', { class: 'muted small' }, `Shrinkray changed ${undo.count} setting${undo.count === 1 ? '' : 's'} in this project on ${time(undo.at)}.`),
+          h('button', { class: 'secondary', onclick: () => confirmRun('revert'), disabled: !!p?.problem }, 'Undo those changes'),
+        )
+      : null,
+  ];
+}
+
+function confirmView(): Child[] {
+  const p = state.apply.project!;
+  const back = h('button', { class: 'secondary', onclick: () => ((state.apply.phase = 'idle'), render()) }, 'Back');
+  if (state.apply.mode === 'revert') {
+    const undo = undoRecord(p.path);
+    return [
+      h('p', {}, `Put back the settings Shrinkray changed${undo ? ` on ${time(undo.at)}` : ''}? Unity opens the project in the background to do it.`),
+      h('div', { class: 'row' }, h('button', { onclick: () => void startRun(), disabled: !!p.problem }, 'Undo the changes'), back),
+    ];
+  }
+  const changes = pickedChanges();
+  const settings = changes.filter((c) => c.kind === 'player');
+  const assets = changes.filter((c) => c.kind !== 'player');
+  return [
+    h('p', {}, 'Shrinkray will change these settings in ', h('span', { class: 'mono' }, p.path), ', then build the project for WebGL.'),
+    settings.length ? h('ul', { class: 'change-list' }, ...settings.map((c) => h('li', {}, describe(c)))) : null,
+    assets.length
+      ? h(
+          'details',
+          { open: assets.length <= 8 },
+          h('summary', {}, `Import settings of ${assets.length} asset${assets.length === 1 ? '' : 's'}`),
+          h(
+            'table',
+            { class: 'items' },
+            h('tbody', {}, ...assets.map((c) => h('tr', {}, pathCell('path' in c ? c.path : ''), h('td', { class: 'num' }, describe(c))))),
+          ),
+        )
+      : null,
+    h(
+      'p',
+      { class: 'muted small' },
+      'Close the project in Unity first. If it’s in version control, commit before you go on, so you can review the changes. Shrinkray also keeps a record, so Undo can put the settings back.',
+    ),
+    h('div', { class: 'row' }, h('button', { onclick: () => void startRun(), disabled: !!p.problem }, 'Apply and rebuild'), back),
+    p.problem ? h('p', { class: 'bad small' }, p.problem) : null,
+  ];
+}
+
+function runningView(): Child[] {
+  const a = state.apply;
+  return [
+    h(
+      'div',
+      { class: 'running' },
+      h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+      h(
+        'div',
+        {},
+        h('p', {}, a.mode === 'apply' ? `Rebuilding with Unity ${a.project?.unityVersion ?? ''}` : 'Undoing the changes with Unity'),
+        h('p', { class: 'muted small', id: 'run-progress', role: 'status' }, a.progress),
+      ),
+      h('span', { class: 'num muted', id: 'run-elapsed' }, duration(Date.now() - a.startedAt)),
+    ),
+    h('p', { class: 'muted small' }, 'Unity works in the background without a window. A WebGL build takes a few minutes; the first one of a project takes longest.'),
+    h('div', { class: 'row' }, h('button', { class: 'secondary', onclick: () => void cancelRun() }, 'Stop')),
+  ];
+}
+
+function doneView(outcome: RunOutcome): Child[] {
+  const a = state.apply;
+  const result = outcome.result;
+  const back = h('button', { class: 'secondary', onclick: () => ((a.phase = 'idle'), render()) }, 'Done');
+  const lists = [
+    result?.applied.length
+      ? h('details', {}, h('summary', {}, `Changed (${result.applied.length})`), h('ul', { class: 'change-list' }, ...result.applied.map((t) => h('li', {}, t))))
+      : null,
+    result?.skipped.length
+      ? h('details', {}, h('summary', {}, `Left as they were (${result.skipped.length})`), h('ul', { class: 'change-list muted' }, ...result.skipped.map((t) => h('li', {}, t))))
+      : null,
+  ];
+  if (!outcome.ok) {
+    return [
+      h('p', { class: 'big' }, outcome.cancelled ? 'Stopped' : 'That didn’t work'),
+      h('p', { class: outcome.cancelled ? 'muted' : 'bad' }, outcome.error ?? 'Unity stopped before it finished.'),
+      result?.undoPath ? h('p', { class: 'muted small' }, 'The settings Shrinkray changed before that stay changed. Undo puts them back.') : null,
+      ...lists,
+      h('div', { class: 'row' }, h('button', { class: 'secondary', onclick: () => void reveal(outcome.logPath) }, 'Show Unity’s log'), back),
+    ];
+  }
+  if (a.mode === 'revert') return [h('p', { class: 'big' }, 'Settings put back'), ...lists, h('div', { class: 'row' }, back)];
+
+  const before = a.before ? downloadSize(a.before) : null;
+  const after = a.after ? downloadSize(a.after) : null;
+  const delta = before !== null && after !== null ? after - before : null;
+  return [
+    h('p', { class: 'big' }, 'New build ready'),
+    h(
+      'div',
+      { class: 'headline' },
+      before !== null ? h('div', {}, h('p', { class: 'muted small' }, 'Before'), h('p', { class: 'number dim' }, bytes(before))) : null,
+      after !== null ? h('div', {}, h('p', { class: 'muted small' }, 'Players download now'), h('p', { class: 'number' }, bytes(after))) : null,
+      delta !== null && before
+        ? h(
+            'div',
+            {},
+            h('p', { class: 'muted small' }, 'Difference'),
+            h('p', { class: `number ${delta < 0 ? 'good' : delta > 0 ? 'bad' : 'dim'}` }, `${signedBytes(delta)} (${delta < 0 ? "−" : "+"}${percent(Math.abs(delta), before)})`),
+          )
+        : null,
+    ),
+    h('p', { class: 'mono small path', title: outcome.outputPath ?? '' }, outcome.outputPath ?? ''),
+    result?.buildSeconds ? h('p', { class: 'muted small' }, `Unity built it in ${duration(result.buildSeconds * 1000)}.`) : null,
+    h(
+      'div',
+      { class: 'row' },
+      h('button', { onclick: () => void saveZip() }, 'Save as .zip…'),
+      h('button', { class: 'secondary', onclick: () => void reveal(outcome.outputPath!) }, 'Show in folder'),
+      h('button', { class: 'secondary', onclick: () => void openNewBuild() }, 'Open it in Shrinkray'),
+      back,
+    ),
+    ...lists,
+    h('p', { class: 'muted small' }, 'Test the new build before you upload it. Undo puts the project settings back.'),
+  ];
 }
 
 /** Keeps the file name whole and shortens the folders in front of it. */
@@ -613,6 +1156,15 @@ function changesView(c: Comparison): HTMLElement {
 document.querySelector('#open')!.addEventListener('click', () => void pickFolder());
 
 void listen<string>('build-changed', () => void rescan({ fromWatcher: true }));
+
+void listen<string>('unity-progress', (event) => {
+  state.apply.progress = event.payload;
+  updateProgress();
+});
+void listen<RunOutcome>('unity-done', (event) => void finishRun(event.payload));
+window.setInterval(() => {
+  if (state.apply.phase === 'running') updateProgress();
+}, 1000);
 
 void getCurrentWebview().onDragDropEvent((event) => {
   const type = event.payload.type;

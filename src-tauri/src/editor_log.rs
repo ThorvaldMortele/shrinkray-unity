@@ -19,6 +19,8 @@ pub struct LogRead {
     /// The platform that report was built for, as the log names it: "WebGL", "Win", "Android"…
     pub report_platform: Option<String>,
     pub unity_version: Option<String>,
+    /// The Unity project the log belongs to.
+    pub project_path: Option<String>,
 }
 
 /// How far before the report to look for the platform of the build.
@@ -83,6 +85,7 @@ fn read_one(path: &Path) -> Result<LogRead, String> {
         report,
         report_platform,
         unity_version: editor_version(&bytes),
+        project_path: project_path(&bytes),
     })
 }
 
@@ -127,6 +130,15 @@ fn editor_version(bytes: &[u8]) -> Option<String> {
     (!version.is_empty()).then(|| String::from_utf8_lossy(&version).to_string())
 }
 
+/// "Successfully changed project path to: C:\Dev\Game", logged when a project opens.
+fn project_path(bytes: &[u8]) -> Option<String> {
+    let marker = b"Successfully changed project path to: ";
+    let at = rfind(bytes, marker)? + marker.len();
+    let line: Vec<u8> = bytes[at..].iter().copied().take_while(|b| *b != b'\n' && *b != b'\r').collect();
+    let path = String::from_utf8_lossy(&line).trim().to_string();
+    (!path.is_empty()).then_some(path)
+}
+
 fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).rposition(|w| w == needle)
 }
@@ -143,6 +155,7 @@ mod tests {
         fs::write(
             &path,
             "Built from '6000.0/respin' branch; Version is '6000.0.66f2 (b20bc5da3050) revision 1'\n\
+             Successfully changed project path to: C:\\Dev\\Game\r\nC:/Dev/Game\n\
              Build Report\nold\n-----\nBuild Report\nnew\n",
         )
         .unwrap();
@@ -150,6 +163,7 @@ mod tests {
         assert_eq!(log.report.as_deref(), Some("Build Report\nnew\n"));
         assert_eq!(log.report_platform, None);
         assert_eq!(log.unity_version.as_deref(), Some("6000.0.66f2"));
+        assert_eq!(log.project_path.as_deref(), Some("C:\\Dev\\Game"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -9,6 +9,8 @@ import type { BuildFile, BuildScan } from './types';
 export interface FixItem {
   label: string;
   size: number;
+  /** The asset's project path, for items from Unity's build report. */
+  path?: string;
 }
 
 export interface Fix {
@@ -225,7 +227,7 @@ function reportFixes(report: BuildReport, tab: string, version: [number, number]
   const category = (name: string) => report.categories.find((c) => c.name.toLowerCase() === name)?.size ?? 0;
   const pick = (type: AssetType, min: number) => own.filter((a) => a.type === type && a.size >= min);
   const total = (assets: Asset[]) => assets.reduce((s, a) => s + a.size, 0);
-  const items = (assets: Asset[]) => assets.map((a) => ({ label: a.path, size: a.size }));
+  const items = (assets: Asset[]) => assets.map((a) => ({ label: a.path, size: a.size, path: a.path }));
   const uncompressed = 'uncompressed in the build';
 
   const textures = pick('texture', THRESHOLDS.textureItem);
@@ -256,7 +258,7 @@ function reportFixes(report: BuildReport, tab: string, version: [number, number]
       title: 'Compress the biggest audio clips',
       why: 'Music and long ambience loops are usually the biggest audio in a build.',
       where: [
-        `Audio Clip Inspector → ${tab} override: lower Quality`,
+        'Audio Clip Inspector → Default: lower Quality (Unity has no WebGL-only audio settings)',
         'Force To Mono for sound effects; Override Sample Rate (22050 Hz) where nobody will hear the difference',
       ],
       stake: total(audio),
