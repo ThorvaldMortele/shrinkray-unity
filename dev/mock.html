@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Shrinkray (browser preview)</title>
+    <!-- Runs the UI in a plain browser with Tauri faked: `npm run dev`, then open /dev/mock.html.
+         Put a scan (from `cargo run --example scan`) in dev/fixtures/scan.json and,
+         optionally, a log in dev/fixtures/Editor.log. The fixtures folder is git-ignored. -->
+    <script type="module" src="/dev/mock.ts"></script>
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand"><img src="/icon.svg" alt="" width="28" height="28" /><span>Shrinkray</span></div>
+      <div class="row">
+        <span id="watch" class="watching small" hidden>Watching for new builds</span>
+        <button id="open" class="secondary">Open build folder</button>
+      </div>
+    </header>
+    <main id="app"></main>
+    <div id="toast" class="toast" role="status" hidden></div>
+  </body>
+</html>

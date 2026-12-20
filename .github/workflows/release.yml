@@ -1,0 +1,63 @@
+# Push a tag like v0.1.0 to build the Windows and Linux installers and attach them to a
+# draft GitHub Release. Review the draft, then publish it.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+          - platform: ubuntu-22.04
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Linux build dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - run: npm ci
+      - run: npm test
+      # Type-checks and builds dist/, which the Rust build embeds.
+      - run: npm run build
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'Shrinkray ${{ github.ref_name }}'
+          releaseBody: |
+            Download the installer for your system below.
+
+            - **Windows:** the `.exe` (or the `.msi`). Windows may warn that the app is from an unknown publisher: choose **More info → Run anyway**.
+            - **Linux:** the `.AppImage` (make it executable and run it), or the `.deb` for Debian and Ubuntu.
+          releaseDraft: true
+          prerelease: false
